@@ -120,9 +120,9 @@ $bmp.Save($dst,$enc,$ep)
 | assetId | 文件 | 说明 |
 |---|---|---|
 | `avatar-*` ×15 | .svg | **程序化矢量剪影，决定长期保留**（不做 AI 头像） |
-| `audio-call-ringback` | .mp3 | 拨号回铃 |
-| `audio-doorbell-knock` | .mp3 | 门铃敲门（循环，音量 0.8） |
-| `audio-heartbeat` | .mp3 | 风险红边心跳 |
+| `audio-call-ringback` | .mp3 | 来电振铃（`call:ring`）+ 外呼回铃（`call:ringback`），同一素材两路 voice |
+| `audio-doorbell-knock` | .mp3 | 门铃敲门（循环 15s，音量 0.8 —— 数据 `audio.volume`，`audio.ts` 的 gain） |
+| `audio-heartbeat` | .mp3 | 终章倒计时心跳 / 受威胁来电的静默段（ambience 通道） |
 | `video-doorbell-dao-loop` | .mp4 | 门铃"实时画面"循环视频；缺失时回落 `avatar-dao`，再回落剪影 |
 
 ---

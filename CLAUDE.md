@@ -37,7 +37,7 @@ The old engine (`src/engine/**`: PuzzleService / EffectExecutor / ClueRegistry /
 - `src/data/loader.ts` is the **only** module that touches `public/data`. It fetches via `import.meta.env.BASE_URL + 'data/...'`, validates with Zod, builds in-memory indices, and exposes **synchronous** query getters (`getChapterById`, `getPuzzleById`, …). All getters call `requireIndex()` which **throws** if data isn't loaded yet — see the load-order invariant below.
 - `src/game/gameStore.ts` — Zustand store persisted to localStorage key `webgame-save` (curried `create<T>()(persist(...))` form). The state is a **minimal checkpoint**: `collectedEvidenceIds`, `solvedPuzzleIds`, chapter/ending flags, `countdowns`, settings. The v2→v3 migration deliberately strips the old engine fields (`risk` / `clue` / `unlocked*` / `visited*`). Actions are semantic only: `collectEvidence / markPuzzleSolved / startCountdown / pushEnding / resetGame`.
 - `src/game/answerCheck.ts` — pure `checkAnswer(puzzleId, value)` against `puzzles.json` `answer` + `matchStrategy`. **The one and only place that knows how to validate an answer.**
-- `src/game/{evidence,countdown,persistence,audio,settingsStore}.ts` — idempotent evidence collection, countdown helpers, checkpoint read/write + cross-tab sync, looping audio, settings.
+- `src/game/{evidence,countdown,persistence,audio,settingsStore}.ts` — idempotent evidence collection, countdown helpers, checkpoint read/write + cross-tab sync, audio (voice/channel lifecycle — see `docs/engineering/AUDIO.md`), settings.
 - `src/utils/shellState.ts` — the shell-facing adapter and the side-effect chokepoint: notifications, incoming call, `deliverDoorbell`, `useCountdown`, `watchCountdownExpiry` (countdown 归零 → `pushEnding('bad')`), audio, vibration. **The finale (3-minute countdown + threat SMS + doorbell + heartbeat) is started here, from the phone side**, when `ev-lab-funding-report` lands in `collectedEvidenceIds` (PhoneShell subscribes to it) — sites open in a new tab and cannot drive the phone UI.
 - Sites talk to the game through exactly one module: `src/sites/shared/gameEvent.ts` (`reportPuzzleSolved` / `reportEvidenceCollected` / `reportPageViewed`).
 - **Risk value is currently a stub** — `useRisk` returns `{ risk: 0, isRedAlert: false, isMaxed: false }`; there is no RiskService.
@@ -91,6 +91,7 @@ When docs disagree (e.g. `docs/game_about/**` vs. `.claude/CLAUDE.md` §6), `.cl
 
 - `docs/engineering/SCHEMA.md` — human-readable version of the type contract (`src/types/index.ts`).
 - `docs/engineering/ASSETS.md` — **static-asset contract + full inventory** (naming, candidate-extension resolution, size budget, reuse map, watermark cleanup log).
+- `docs/engineering/AUDIO.md` — **audio/sfx lifecycle contract** (voice key / channel / ownership, ring state machine, call-script audio rules, the "don't call stop() for local cleanup" rules, regression script). Read before touching any play/stop code.
 - `docs/engineering/AGENT_OWNERSHIP.md` — full file-ownership table.
 - `docs/engineering/DEPLOYMENT.md` — GitHub Pages deployment details (base, HashRouter, the `import.meta.env.BASE_URL` gotcha).
 - `docs/engineering/REVIEW_REPORT.md` — Phase 5 adversarial audit results + known issues, plus the 后续修订 log (low-severity items documented there are acceptable; do not reintroduce the fixed high/medium findings).

@@ -25,6 +25,7 @@ import {
   watchNewGameReset,
   watchSiteIdleSms,
   watchSmsTriggers,
+  watchEndingAudio,
   triggerThreatIncomingCall,
   startFinaleCountdown,
 } from '@/utils/shellState'
@@ -69,7 +70,13 @@ export function PhoneShell({ children }: { children?: ReactNode }) {
     watchCountdownExpiry()
     watchSmsTriggers()
     watchSiteIdleSms()
-    return watchNewGameReset()
+    const offReset = watchNewGameReset()
+    // 结局静音：无论走 good/normal/bad 哪条路径，铃声/心跳/震屏都必须在结局画面出现时停干净
+    const offEnding = watchEndingAudio()
+    return () => {
+      offEnding()
+      offReset()
+    }
   }, [])
 
   // 登录实验室后台（puzzle-lab-backend 解）→ 监视者打进威胁来电（振铃+心跳）。

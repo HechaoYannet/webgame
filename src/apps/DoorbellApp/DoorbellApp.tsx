@@ -25,6 +25,7 @@ import { useGameStore } from '@/game/gameStore';
 import { useCountdown, useDoorbellState } from '@/utils/shellState';
 import { imageUrlCandidates, mediaUrlCandidates } from '@/utils/assetUrl';
 import { formatGameFullStamp } from '@/utils/time';
+import { startVibration } from '@/utils/haptics';
 
 const COUNTDOWN_ID = 'countdown-finale';
 const DOORBELL_EVENT_ID = 'doorbell-dao-visit';
@@ -61,16 +62,12 @@ export default function DoorbellApp(): ReactNode {
     ? ''
     : formatGameFullStamp(baseStampMs + elapsedSec * 1000);
 
-  // 本组件额外补一条周期震屏（门铃 deviceFeedback），音频由 deliverDoorbell 已启
+  // 本组件额外补一条周期震屏（门铃 deviceFeedback），音频由 deliverDoorbell 已启。
+  // 震动统一走 @/utils/haptics（受设置 vibrationEnabled 控制；旧实现直接调
+  // navigator.vibrate，玩家关掉震动照样被震）。
   useEffect(() => {
     if (!pushed) return;
-    const hapticInt = setInterval(() => {
-      // @/game 无独立 HapticsService；就地降级震屏（可选，受浏览器支持限制）
-      navigator.vibrate?.(30);
-    }, 2400);
-    return () => {
-      clearInterval(hapticInt);
-    };
+    return startVibration(30, 2400);
   }, [pushed]);
 
   // 坏结局已达成 → 黑屏（countdownExpired 后 watchCountdownExpiry 推 bad，不可回退，CLAUDE.md §6.6）

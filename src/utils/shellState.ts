@@ -19,7 +19,12 @@ import type { ChapterId, EndingId, EvidenceId, PuzzleId } from '@/types'
 import { useGameStore } from '@/game/gameStore'
 import * as countdown from '@/game/countdown'
 import { isFinaleSatisfied, listAll, getKeyEvidence, getRequiredForFinale } from '@/game/evidence'
-import { play as playAudio, stop as stopAudio } from '@/game/audio'
+import {
+  play as playAudio,
+  stop as stopAudio,
+  stopAll as stopAllAudio,
+  isPlaying as isAudioPlaying,
+} from '@/game/audio'
 import { getAllSmsEvents, getSmsEventById, getDoorbellEventById, getMonologueByChapter } from '@/data/loader'
 import type { SmsEvent, DoorbellEvent, Monologue } from '@/types'
 import { gameNowMs } from '@/utils/time'
@@ -55,6 +60,10 @@ export interface ToastItem {
  * 来电运行态。threat=true 表示威胁来电（登录新希望后台后由监视者触发）：
  * 振铃 + 心跳双音频循环，接听走 phone/phone/call-scripts.json call-script-zhangqiang-threat-incoming（6 秒静默挂断），
  * 拒接仅停振铃。普通来电（暂未启用）threat=false 仅振铃。
+ *
+ * 振铃生命周期：triggerThreatIncomingCall 起 → 接听（answerIncomingCall）/拒接
+ * （endIncomingCall）/30s 无人接听（自动挂断）三者之一必须收尾。铃声与心跳音
+ * 的启停全部走本文件的 syncAmbience，业务侧不得直接 stopAudio。
  */
 export interface IncomingCallState {
   active: boolean
@@ -178,9 +187,75 @@ export function setIncomingCall(call: ShellRuntimeState['incomingCall']): void {
   setState({ incomingCall: call })
 }
 
+// ===== 音频生命周期（全站唯一调度点）=====
+// 旧实现：5 处 playAudio + 7 处 stopAudio()（停全部）。结果是"铃声响在不该响的地方，
+// 而且一停就停整机"——挂断电话会把终章心跳音一起掐掉，接听来电会把倒计时心跳掐掉，
+// 关闭门铃同理。现在改成：
+//   * 振铃只在 ring 通道，key = call:ring（与外呼回铃音 call:ringback 分开）；
+//   * 心跳/通话伴音是"长音"，由 syncAmbience 依当前状态推导（单一来源，不会叠两路）；
+//   * 局部清理一律 stop(key)/stopChannel，silenceAll 只在结局/倒计时归零/重开一局用。
+
+/** 终局倒计时 id（StatusBar/DoorbellApp/PhoneShell 共用常量）。 */
+export const COUNTDOWN_FINALE_ID = 'countdown-finale'
+
+const RING_ASSET_ID = 'audio-call-ringback'
+/** 来电振铃语音键（与外呼回铃音 call:ringback 区分，互不顶掉）。 */
+const RING_VOICE_KEY = 'call:ring'
+const HEARTBEAT_ASSET_ID = 'audio-heartbeat'
+/** 无人接听自动挂断（毫秒）。真实手机约 30s；不设上限会无限循环振铃。 */
+const RING_TIMEOUT_MS = 30_000
+
+let _ringTimer: ReturnType<typeof setTimeout> | null = null
+/** 通话脚本当前块要求的伴音（call-script block.audioAssetId），由 PhoneApp 声明。 */
+let _callAudioAssetId: string | null = null
+/** 当前在播的长音 assetId，用于边沿触发式启停。 */
+let _ambienceAssetId: string | null = null
+
+function clearRingTimer(): void {
+  if (_ringTimer) {
+    clearTimeout(_ringTimer)
+    _ringTimer = null
+  }
+}
+
+/** 长音的唯一来源：终章倒计时 / 威胁来电振铃 → 心跳；否则看通话脚本要不要伴音。 */
+function ambienceWantAsset(): string | null {
+  if (useGameStore.getState().finished) return null
+  if (countdown.isActive(COUNTDOWN_FINALE_ID)) return HEARTBEAT_ASSET_ID
+  if (runtimeState.incomingCall?.active) return HEARTBEAT_ASSET_ID
+  return _callAudioAssetId
+}
+
+/** 长音调度（幂等，可随时重复调用）。 */
+function syncAmbience(): void {
+  const want = ambienceWantAsset()
+  if (want === _ambienceAssetId && (want === null || isAudioPlaying(want))) return
+  const prev = _ambienceAssetId
+  _ambienceAssetId = want
+  if (prev && prev !== want) stopAudio(prev)
+  if (want) playAudio(want, { key: want, channel: 'ambience', loop: true })
+}
+
+/** 整机静音（结局 / 倒计时归零 / 重开一局）：停全部并清长音记账。 */
+function silenceAll(): void {
+  stopAllAudio()
+  _ambienceAssetId = null
+}
+
 /**
- * 触发威胁来电（登录新希望后台后由监视者打进）。振铃 audio-call-ringback + 心跳
- * audio-heartbeat 双音频循环，并推一条系统通知。幂等：已在振铃则不重复触发。
+ * 声明"当前通话块要的伴音"（call-script block.audioAssetId）。传 null = 无需伴音。
+ * PhoneApp 在切块/挂断时调用，避免与终章心跳同一素材被两路各放一遍。
+ */
+export function setCallAudio(assetId: string | null): void {
+  if (_callAudioAssetId === assetId) return
+  _callAudioAssetId = assetId
+  syncAmbience()
+}
+
+/**
+ * 触发威胁来电（登录新希望后台后由监视者打进）。振铃 audio-call-ringback +
+ * 心跳 audio-heartbeat 双音频循环，并推一条系统通知。幂等：已在振铃则不重复触发。
+ * 30s 无人处理自动挂断（否则铃声会一直响，甚至响进结局画面）。
  */
 export function triggerThreatIncomingCall(): void {
   if (runtimeState.incomingCall?.active) return
@@ -194,8 +269,22 @@ export function triggerThreatIncomingCall(): void {
       scriptId,
     },
   })
-  playAudio('audio-call-ringback', true)
-  playAudio('audio-heartbeat', true)
+  playAudio(RING_ASSET_ID, { key: RING_VOICE_KEY, channel: 'ring', loop: true })
+  clearRingTimer()
+  _ringTimer = setTimeout(() => {
+    _ringTimer = null
+    if (!runtimeState.incomingCall?.active) return
+    endIncomingCall()
+    pushNotification({
+      kind: 'call',
+      title: '未接来电',
+      body: '未知号码',
+      style: 'warning',
+      appId: 'phone',
+      appIcon: 'phone',
+    })
+  }, RING_TIMEOUT_MS)
+  syncAmbience()
   pushNotification({
     kind: 'call',
     title: '来电',
@@ -206,11 +295,15 @@ export function triggerThreatIncomingCall(): void {
   })
 }
 
-/** 停止来电振铃（接听/拒接/超时调用）。停双音频，清来电态。 */
+/**
+ * 停止来电振铃（接听/拒接/超时调用）：停振铃 + 清来电态。
+ * 只停振铃这一路——心跳音归倒计时所有，若终章正在跑，接听电话不该让心跳消失。
+ */
 export function endIncomingCall(): void {
-  stopAudio('audio-call-ringback')
-  stopAudio('audio-heartbeat')
+  clearRingTimer()
+  stopAudio(RING_VOICE_KEY)
   setState({ incomingCall: null })
+  syncAmbience()
 }
 
 /**
@@ -299,40 +392,47 @@ export function deliverSms(smsEventId: string): void {
 /** 推送一条门铃事件（激活实时画面）+ 震屏 + 红边 + 敲门音频。doorbellEventId 来自 phone/doorbell-events.json。 */
 export function deliverDoorbell(doorbellEventId: string): void {
   const ev: DoorbellEvent | undefined = getDoorbellEventById(doorbellEventId)
-  if (runtimeState.deliveredDoorbellIds.includes(doorbellEventId)) {
-    setState({ activeDoorbellId: doorbellEventId })
-  } else {
-    setState({
-      deliveredDoorbellIds: [...runtimeState.deliveredDoorbellIds, doorbellEventId],
-      activeDoorbellId: doorbellEventId,
-    })
-  }
+  const firstDelivery = !runtimeState.deliveredDoorbellIds.includes(doorbellEventId)
+  setState({
+    deliveredDoorbellIds: firstDelivery
+      ? [...runtimeState.deliveredDoorbellIds, doorbellEventId]
+      : runtimeState.deliveredDoorbellIds,
+    activeDoorbellId: doorbellEventId,
+  })
+  // 重复推送只重激活画面：不再重复响铃/震屏/弹通知（旧实现每次都重放一遍敲门音）。
+  if (!firstDelivery) return
   setShaking(true)
   setRedEdgeIntensity(0.9)
-  if (ev) {
-    pushNotification({
-      kind: 'doorbell',
-      title: ev.title,
-      body: ev.pushNotification.body,
-      style: 'danger',
-      appId: 'doorbell',
-      appIcon: 'doorbell',
+  if (!ev) return
+  pushNotification({
+    kind: 'doorbell',
+    title: ev.title,
+    body: ev.pushNotification.body,
+    style: 'danger',
+    appId: 'doorbell',
+    appIcon: 'doorbell',
+  })
+  if (ev.audio?.assetId) {
+    playAudio(ev.audio.assetId, {
+      channel: 'sfx',
+      loop: ev.audio.loop ?? true,
+      // 数据里声明了 volume（门铃 0.8），旧实现读取后丢掉了
+      gain: ev.audio.volume ?? 1,
+      // 循环敲门 15 秒后自动停。计时器归 audio 模块托管：重播会重置，
+      // 不会再出现"上一局残留的 15s 定时器杀掉这一局的敲门音"。
+      durationMs: ev.audio.loop === false ? undefined : 15000,
     })
-    if (ev.audio?.assetId) {
-      playAudio(ev.audio.assetId, ev.audio.loop ?? true)
-      // 敲门音循环 15 秒后自动停（避免无限敲门噪音；心跳音由倒计时全程驱动）
-      if (ev.audio.loop !== false) {
-        setTimeout(() => stopAudio(ev.audio!.assetId), 15000)
-      }
-    }
   }
 }
 
-/** 关闭当前门铃激活态（震屏停、红边交还倒计时驱动）。 */
+/** 关闭当前门铃激活态（震屏停、红边交还倒计时驱动、只停敲门音）。 */
 export function dismissDoorbell(): void {
+  const activeId = runtimeState.activeDoorbellId
   setState({ activeDoorbellId: null })
   setShaking(false)
-  stopAudio()
+  const ev = activeId ? getDoorbellEventById(activeId) : undefined
+  const assetId = ev?.audio?.assetId
+  if (assetId) stopAudio(assetId)
 }
 
 // ===== 终局三件套（去引擎化后由"查看经费报告页"单点触发，幂等）=====
@@ -350,7 +450,8 @@ export function startFinaleCountdown(): void {
   store.advanceChapter('ch-finale')
   deliverSms('sms-zhangqiang-threat')
   deliverDoorbell('doorbell-dao-visit')
-  playAudio('audio-heartbeat', true)
+  // 心跳音由 syncAmbience 依据"倒计时是否在跑"自动起（不再手动 play，避免重复叠加）
+  syncAmbience()
   setRedEdgeIntensity(0.9)
   setShaking(true)
   pushNotification({
@@ -362,9 +463,6 @@ export function startFinaleCountdown(): void {
     appId: 'album',
   })
 }
-
-/** 终局倒计时 id（StatusBar/DoorbellApp/PhoneShell 共用常量）。 */
-export const COUNTDOWN_FINALE_ID = 'countdown-finale'
 
 /** 取已送达短信 id 列表（SmsApp 用）。 */
 export function getDeliveredSmsIds(): string[] {
@@ -518,16 +616,40 @@ let _expiryTimer: ReturnType<typeof setInterval> | null = null
 export function watchCountdownExpiry(): void {
   if (_expiryWired) return
   _expiryWired = true
-  const ID = 'countdown-finale'
+  const ID = COUNTDOWN_FINALE_ID
   _expiryTimer = setInterval(() => {
     const info = countdown.tick(ID)
     if (info && info.expired && !useGameStore.getState().finished) {
       setShaking(false)
       setRedEdgeIntensity(0)
-      stopAudio()
+      clearRingTimer()
+      if (runtimeState.incomingCall?.active) setState({ incomingCall: null })
+      _callAudioAssetId = null
+      silenceAll()
       useGameStore.getState().pushEnding('bad')
     }
   }, 250)
+}
+
+/**
+ * 结局静音：finished 翻真的瞬间停掉整机声音、收起来电覆盖层。
+ *
+ * 旧实现只有"倒计时归零"这一条路径会静音：走 good/normal 结局、或在来电振铃时
+ * 达成结局，铃声会继续响在结局字幕上；来电覆盖层（zIndex 62）也会一直留在
+ * 手机界面里，玩家退回桌面再进电话 App 才消失。新周目（finished 回到 false）
+ * 时重新武装。
+ */
+export function watchEndingAudio(): () => void {
+  let wasFinished = useGameStore.getState().finished
+  return useGameStore.subscribe((s) => {
+    if (s.finished === wasFinished) return
+    wasFinished = s.finished
+    if (!s.finished) return
+    clearRingTimer()
+    if (runtimeState.incomingCall?.active) setState({ incomingCall: null })
+    _callAudioAssetId = null
+    silenceAll()
+  })
 }
 
 /**
@@ -543,7 +665,9 @@ export function watchCountdownExpiry(): void {
 export function resetShellRuntime(): void {
   for (const t of toastTimers.values()) clearTimeout(t)
   toastTimers.clear()
-  stopAudio()
+  clearRingTimer()
+  _callAudioAssetId = null
+  silenceAll()
   runtimeState = {
     notifications: [],
     fullscreenAlert: { visible: false, text: '', style: 'info' },
@@ -674,6 +798,9 @@ export function _resetShellRuntimeForTest(): void {
   _expiryWired = false
   for (const t of toastTimers.values()) clearTimeout(t)
   toastTimers.clear()
+  clearRingTimer()
+  _callAudioAssetId = null
+  silenceAll()
   runtimeState = {
     notifications: [],
     fullscreenAlert: { visible: false, text: '', style: 'info' },

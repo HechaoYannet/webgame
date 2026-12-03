@@ -39,7 +39,13 @@ import {
 import { checkAnswer } from '@/game/answerCheck';
 import { useGameStore } from '@/game/gameStore';
 import * as AudioService from '@/game/audio';
-import { useCountdown, usePendingAnsweredCall, consumePendingAnsweredCall } from '@/utils/shellState';
+import {
+  useCountdown,
+  usePendingAnsweredCall,
+  consumePendingAnsweredCall,
+  setCallAudio,
+} from '@/utils/shellState';
+import { vibrate } from '@/utils/haptics';
 import { formatGameTime } from '@/utils/time';
 
 type Phase = 'recents' | 'dial' | 'calling';
@@ -77,13 +83,21 @@ function normalizeDigits(s: string): string {
   return s.replace(/[^\d*#+]/g, '');
 }
 
-/** 轻触反馈（就地替代 HapticsService.vibrate）。 */
-function haptic(ms = 30): void {
-  try {
-    navigator.vibrate?.(ms);
-  } catch {
-    // 忽略
-  }
+/** 外呼回铃音的语音键（与来电振铃 call:ring 分开，互不顶掉）。 */
+const CALL_RINGBACK_ASSET = 'audio-call-ringback';
+const CALL_RINGBACK_KEY = 'call:ringback';
+
+/** 台词块推进节奏（毫秒）。倒计时紧迫时加速——分支 endEffects 的定时也必须用它，
+ * 否则结局会在分支台词还没播完时就盖上来（旧实现写死 2400）。 */
+function blockDelayMs(countdownRunning: boolean): number {
+  return countdownRunning ? 2400 : 3500;
+}
+
+/** 结束一次通话的音频：只停本通话的两路声音，绝不 stopAll。
+ * 旧实现调 AudioService.stop()（停全部），挂断电话会把终章心跳音一起掐掉。 */
+function stopCallAudio(): void {
+  AudioService.stop(CALL_RINGBACK_KEY);
+  setCallAudio(null);
 }
 
 export default function PhoneApp(): ReactNode {
@@ -127,7 +141,8 @@ export default function PhoneApp(): ReactNode {
   const backToRecents = () => {
     setPhase('recents');
     setCaller(null);
-    AudioService.stop();
+    // 只清本通话的音频（回铃音/伴音）；终章心跳、门铃等由各自的生命周期owner管理。
+    stopCallAudio();
   };
 
   if (phase === 'calling' && caller) {
@@ -189,7 +204,7 @@ export default function PhoneApp(): ReactNode {
                 key={k.d}
                 style={keyBtn}
                 onClick={() => press(k.d)}
-                onPointerDown={() => haptic(30)}
+                onPointerDown={() => vibrate(30)}
               >
                 <div style={{ fontSize: 26, fontWeight: 600 }}>{k.d}</div>
                 {k.sub && <div style={{ fontSize: 9, letterSpacing: 1, color: '#888' }}>{k.sub}</div>}
@@ -266,6 +281,8 @@ function CallView({ display, script, onHangup }: CallViewProps): ReactNode {
   const [status, setStatus] = useState<string>('正在呼叫…');
   const [evidencePromptOpen, setEvidencePromptOpen] = useState(false);
   const [waitingEvidenceResult, setWaitingEvidenceResult] = useState(false);
+  /** 已判定的分支（提交证据时写入），通话结束时据此执行 endEffects。 */
+  const decidedBranchRef = useRef<'good' | 'normal' | null>(null);
 
   // 终章谜题已解状态（渲染期同步读 gameStore.solvedPuzzleIds）。
   const finalePuzzled = useGameStore((s) => s.solvedPuzzleIds.includes(FINALE_PUZZLE_ID));
@@ -288,6 +305,19 @@ function CallView({ display, script, onHangup }: CallViewProps): ReactNode {
     [baseBlocks, branchBlocks, nowIdx],
   );
 
+  // 何时算"接通"：脚本里第一条台词或"接通"系统提示出现的那一刻。
+  // 回铃音只在接通前响——旧实现从进入通话界面一直循环到挂断，接听来电时还会把
+  // 刚停掉的铃声重新拉起来（"接听之后还在响"的直接原因）。
+  const connected = useMemo(() => {
+    if (!script) return false; // 无脚本的空号：响到"无人接听 / 通话结束"
+    const blocks = [...baseBlocks, ...branchBlocks];
+    const idx = blocks.findIndex(
+      (b) => b.type === 'line' || (b.type === 'system' && /接通/.test(b.text)),
+    );
+    if (idx < 0) return false;
+    return nowIdx >= idx;
+  }, [script, baseBlocks, branchBlocks, nowIdx]);
+
   // 逐块推进；命中特殊节点暂停
   useEffect(() => {
     if (!script) {
@@ -305,7 +335,13 @@ function CallView({ display, script, onHangup }: CallViewProps): ReactNode {
       return () => clearTimeout(t);
     }
     if (callEnded || waitingEvidenceResult || evidencePromptOpen) return;
-    if (nowIdx >= baseBlocks.length + branchBlocks.length) return;
+    const totalBlocks = baseBlocks.length + branchBlocks.length;
+    if (nowIdx >= totalBlocks) {
+      // 台词播完 → 自动挂断。旧实现到这里直接 return，通话永远不会自己结束：
+      // 回铃音/伴音一直响，只能玩家手动挂断（数据里"6 秒静默挂断"的威胁来电尤其明显）。
+      const t = setTimeout(() => setCallEnded(true), 3000);
+      return () => clearTimeout(t);
+    }
 
     const current = [...baseBlocks, ...branchBlocks][nowIdx];
     if (!current) return;
@@ -336,7 +372,7 @@ function CallView({ display, script, onHangup }: CallViewProps): ReactNode {
     }
 
     // line：每 3.5s 推进一条（倒计时紧迫时加速）
-    const delay = countdownRunning ? 2400 : 3500;
+    const delay = blockDelayMs(countdownRunning);
     const t = setTimeout(() => setNowIdx((i) => i + 1), delay);
     return () => clearTimeout(t);
   }, [
@@ -351,11 +387,35 @@ function CallView({ display, script, onHangup }: CallViewProps): ReactNode {
     countdownRunning,
   ]);
 
-  // 入场响铃
+  // 回铃音：仅在"正在呼叫、尚未接通"期间循环，接通/挂断即停。
   useEffect(() => {
-    AudioService.play('audio-call-ringback', true);
-    return () => AudioService.stop('audio-call-ringback');
-  }, []);
+    if (callEnded || connected) {
+      AudioService.stop(CALL_RINGBACK_KEY);
+      return;
+    }
+    AudioService.play(CALL_RINGBACK_ASSET, {
+      key: CALL_RINGBACK_KEY,
+      channel: 'ring',
+      loop: true,
+    });
+    return () => AudioService.stop(CALL_RINGBACK_KEY);
+  }, [connected, callEnded]);
+
+  // 通话台词块自带的伴音（call-script block.audioAssetId，如威胁来电的静默心跳）。
+  // 交给 shellState 统一调度（与终章心跳同一通道），避免同一素材被两路各放一遍。
+  const currentBlockAudio = useMemo(() => {
+    const b = [...baseBlocks, ...branchBlocks][nowIdx] as
+      | (CallScriptBlock & { audioAssetId?: string })
+      | undefined;
+    return b?.audioAssetId ?? null;
+  }, [baseBlocks, branchBlocks, nowIdx]);
+
+  useEffect(() => {
+    setCallAudio(callEnded ? null : currentBlockAudio);
+  }, [currentBlockAudio, callEnded]);
+
+  // 卸载 = 通话彻底结束，撤销伴音声明（幂等；终章心跳由倒计时自己接管）
+  useEffect(() => () => setCallAudio(null), []);
 
   // onHangup 是父组件每次渲染都会重建的函数；若直接进 effect 依赖，倒计时每秒重渲染
   // 都会清理并重建 1.5s 定时器，导致"通话结束"后永远回不到通话记录（挂断键像死键）。
@@ -365,12 +425,20 @@ function CallView({ display, script, onHangup }: CallViewProps): ReactNode {
 
   useEffect(() => {
     if (!callEnded) return;
-    AudioService.stop();
-    haptic(80);
+    stopCallAudio();
+    vibrate(80);
     setStatus('通话结束');
+    // 分支已判定（玩家提交过证据）→ 通话一结束就执行 endEffects（真/普通结局）。
+    // 用"通话结束"这一事件驱动，而不是另起一个按固定 2400ms 估算的定时器：
+    // 后者在倒计时未运行（每块 3500ms）时会让结局盖在还没播完的台词上。
+    const decided = decidedBranchRef.current;
+    decidedBranchRef.current = null;
+    if (decided && dispatcherScript) {
+      applyBranchEndEffects(dispatcherScript.branches?.[decided]?.endEffects ?? []);
+    }
     const t = setTimeout(() => onHangupRef.current(), 1500);
     return () => clearTimeout(t);
-  }, [callEnded]);
+  }, [callEnded, dispatcherScript]);
 
   /** 挂断：通话未结束时先结束；已结束时直接退回通话记录（按钮永远有反馈）。 */
   function hangUp(): void {
@@ -395,19 +463,15 @@ function CallView({ display, script, onHangup }: CallViewProps): ReactNode {
     // 根据校验结果切分支
     const decidedBranch: 'good' | 'normal' = success ? 'good' : 'normal';
     setBranch(decidedBranch);
-    setNowIdx((i) => i + 1); // 跳过 branch 块
+    // 跳到分支台词的第一块。旧实现写 nowIdx+1，落点仍是 base 里那个 branch 节点，
+    // 而 branch 节点不推进（命中即 return）→ 分支台词永远不会滚动显示，通话卡死在这里。
+    setNowIdx(baseBlocks.length);
     setWaitingEvidenceResult(false);
-    // 分支块播完后，把 branch.endEffects 直调执行（真结局闭环）。
-    // pushEnding/openNewsApp → useGameStore.pushEnding（openNewsApp 等价 pushEnding，
-    // EndingOverlay 读 endings.json 渲染）；其余 effect 类型忽略（新机制已无引擎副作用）。
-    const branchData: CallScriptBranch | undefined =
-      dispatcherScript.branches?.[decidedBranch];
-    const branchEndEffects = branchData?.endEffects ?? [];
-    const branchLen = branchData?.blocks.length ?? 0;
-    setTimeout(() => {
-      applyBranchEndEffects(branchEndEffects);
-      setCallEnded(true);
-    }, (branchLen + 1) * 2400);
+    // 只登记分支，不在此执行结局：分支台词播完、通话自然结束时由 callEnded effect
+    // 执行 branch.endEffects（pushEnding/openNewsApp 等价映射为 pushEnding）。
+    // 旧实现在这里按 "(块数+1) × 2400ms" 估算一个定时器，而真实推进节奏是
+    // 3500ms/块（倒计时未运行）——结局会盖在还没播完的台词上。
+    decidedBranchRef.current = decidedBranch;
   }
 
   // 如果当前通话是举报电话但 puzzle-evidence-finale 已解（玩家提前在 AlbumApp 提交过），
